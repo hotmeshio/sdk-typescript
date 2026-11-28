@@ -2,6 +2,9 @@ import { ProviderConfig } from './provider';
 
 /**
  * Options for `DBA.prune()`.
+ *
+ * @deprecated `DBA.prune()` is superseded by `DBA.surveyRetention()` and
+ * `DBA.deleteRetentionBatch()`.
  */
 export interface PruneOptions {
   /**

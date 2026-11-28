@@ -1,4 +1,15 @@
 import { PruneOptions, PruneResult } from '../../types/dba';
+import {
+  DeleteRetentionBatchOptions,
+  ReadRetentionOverviewOptions,
+  ReadRetentionPressureOptions,
+  RetentionApp,
+  RetentionBatchResult,
+  RetentionOverview,
+  RetentionPressure,
+  RetentionSurvey,
+  SurveyRetentionOptions,
+} from '../../types/retention';
 import { guid } from '../../modules/utils';
 import { PostgresConnection } from '../connector/providers/postgres';
 import {
@@ -6,6 +17,8 @@ import {
   PostgresClientOptions,
   PostgresClientType,
 } from '../../types/postgres';
+
+import * as retention from './retention';
 
 /**
  * Database maintenance operations for HotMesh's Postgres backend.
@@ -30,6 +43,31 @@ import {
  *   its own schedule with its own retention window.
  * - {@link DBA.deploy | deploy()} — Pre-deploys the Postgres function
  *   (e.g., during CI/CD migrations) without running a prune.
+ *
+ * ## Guided retention
+ *
+ * For large tables, four methods let a caller survey first and then
+ * delete in small, paced batches it controls. They run plain
+ * parameterized SQL on a client the caller owns: no DDL, no deployed
+ * functions, no schema changes.
+ *
+ * - {@link DBA.discoverRetentionApps | discoverRetentionApps()} — app
+ *   schemas that hold jobs and stream tables
+ * - {@link DBA.surveyRetention | surveyRetention()} — what a walk would
+ *   delete and keep, with storage and health, in one snapshot
+ * - {@link DBA.deleteRetentionBatch | deleteRetentionBatch()} — one
+ *   bounded, oldest-first batch; `rehearse` rolls it back
+ * - {@link DBA.readRetentionPressure | readRetentionPressure()} —
+ *   backlog, replication lag, blocked sessions and dead rows
+ * - {@link DBA.readRetentionOverview | readRetentionOverview()} — sizes
+ *   and the oldest settled row per target, from indexes and statistics
+ *
+ * A job is eligible only when it finished, its engine retention
+ * (`expired_at`) ended before the frozen `asOf`, it completed
+ * (`updated_at`) before `before`, no pending escalation names its
+ * workflow, and its root or parent workflow is not running. A stream
+ * message is eligible when it was processed before `before` and is not
+ * dead-lettered unless asked.
  *
  * ## Attribute stripping preserves export history
  *
@@ -372,6 +410,10 @@ class DBA {
    *   'myapp',
    * );
    * ```
+   *
+   * @deprecated Use the guided retention methods: {@link DBA.surveyRetention}
+   * to plan and {@link DBA.deleteRetentionBatch} to delete in bounded,
+   * oldest-first batches. They run plain SQL with no deployed function or DDL.
    */
   static async deploy(
     connection: PruneOptions['connection'],
@@ -442,6 +484,10 @@ class DBA {
    *   entities: ['book'],
    * });
    * ```
+   *
+   * @deprecated Use the guided retention methods: {@link DBA.surveyRetention}
+   * to plan and {@link DBA.deleteRetentionBatch} to delete in bounded,
+   * oldest-first batches. They run plain SQL with no deployed function or DDL.
    */
   static async prune(options: PruneOptions): Promise<PruneResult> {
     const schema = DBA.safeName(options.appId);
@@ -486,6 +532,89 @@ class DBA {
     } finally {
       await release();
     }
+  }
+
+  /**
+   * Lists app schemas that hold retention tables (`jobs`,
+   * `engine_streams`, `worker_streams`).
+   */
+  static async discoverRetentionApps(
+    client: PostgresClientType,
+  ): Promise<RetentionApp[]> {
+    return retention.discoverRetentionApps(client);
+  }
+
+  /**
+   * Counts what a batch walk over each criteria would delete and keep,
+   * by reason, in one read-only snapshot, with storage statistics and
+   * database health. Deletes nothing.
+   *
+   * @example
+   * ```typescript
+   * const survey = await DBA.surveyRetention({
+   *   appId: 'durable',
+   *   client,
+   *   criteria: [{ target: 'jobs', before: '2026-06-01T00:00:00Z' }],
+   * });
+   * ```
+   */
+  static async surveyRetention(
+    options: SurveyRetentionOptions,
+  ): Promise<RetentionSurvey> {
+    return retention.surveyRetention(DBA.safeName(options.appId), options);
+  }
+
+  /**
+   * Deletes one bounded batch of eligible rows, oldest first, in one
+   * transaction with its own lock and statement timeouts. Pass the
+   * returned `watermark` as `after` to continue. With `rehearse: true`
+   * the transaction rolls back, which measures cost without deleting.
+   *
+   * @example
+   * ```typescript
+   * let after = null;
+   * do {
+   *   const batch = await DBA.deleteRetentionBatch({
+   *     appId: 'durable', client, limit: 200, after,
+   *     criteria: { target: 'jobs', before, asOf },
+   *   });
+   *   after = batch.watermark;
+   *   if (batch.done) break;
+   * } while (true);
+   * ```
+   */
+  static async deleteRetentionBatch(
+    options: DeleteRetentionBatchOptions,
+  ): Promise<RetentionBatchResult> {
+    return retention.deleteRetentionBatch(DBA.safeName(options.appId), options);
+  }
+
+  /**
+   * Reads table sizes, dead rows and the oldest settled row for every
+   * target using index probes and statistics only. Cheap enough for a
+   * dashboard to call on every visit.
+   */
+  static async readRetentionOverview(
+    options: ReadRetentionOverviewOptions,
+  ): Promise<RetentionOverview> {
+    return retention.readRetentionOverview(
+      DBA.safeName(options.appId),
+      options,
+    );
+  }
+
+  /**
+   * Reads the signals a caller checks between batches: engine backlog,
+   * replication slot lag, sessions waiting on `blockerPid`, and dead
+   * rows per target.
+   */
+  static async readRetentionPressure(
+    options: ReadRetentionPressureOptions,
+  ): Promise<RetentionPressure> {
+    return retention.readRetentionPressure(
+      DBA.safeName(options.appId),
+      options,
+    );
   }
 }
 
