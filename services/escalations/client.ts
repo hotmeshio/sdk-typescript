@@ -359,6 +359,10 @@ export class EscalationClientService {
   }
 
   /**
+   * @deprecated Use `DBA.deleteRetentionBatch({ criteria: { target: 'escalations', ... } })`,
+   * which walks ended rows oldest first by end time, honors a minimum age,
+   * and keeps escalations named by open references such as undelivered relay outcomes.
+   *
    * Retention: deletes terminal escalation rows (`resolved`/`cancelled`/`expired`)
    * whose `updated_at` is older than the horizon (a Postgres interval string,
    * e.g. `'90 days'`). Terminal rows are inert — every engine state transition
