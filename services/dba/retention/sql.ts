@@ -74,6 +74,15 @@ export const openOrigin = (schema: string): string => `
       AND p.id <> j.id
   )`;
 
+/** True when a protection keeps the job: a pending escalation or an open origin. */
+export const jobProtected = (
+  schema: string,
+  hasEscalations: boolean,
+): string =>
+  hasEscalations
+    ? `(${pendingEscalation()} OR ${openOrigin(schema)})`
+    : `(${openOrigin(schema)})`;
+
 /** The full eligibility predicate for jobs, protections included. */
 export const jobsEligible = (
   schema: string,

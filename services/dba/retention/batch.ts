@@ -11,8 +11,9 @@ import {
   escalationsAfter,
   escalationsEligible,
   iso,
+  jobProtected,
   jobsAfter,
-  jobsEligible,
+  jobsInScope,
   streamsAfter,
   streamsEligible,
 } from './sql';
@@ -110,37 +111,60 @@ async function deleteJobs(
   const keyset = after ? jobsAfter('$5', '$6') : '';
   if (after) params.push(after.at, after.id);
 
-  // 1. Lock the oldest eligible jobs; rows another session holds are skipped
+  // 1. Take the oldest jobs in scope first, so a batch reads only its window
+  // 2. Check protections on that window, then lock the unprotected rows;
+  //    rows another session holds are skipped
   const { rows } = await client.query(
-    `SELECT j.id::text AS id, ${iso('j.expired_at')} AS at
-     FROM ${schema}.jobs j
-     WHERE ${jobsEligible(schema, '$1', '$2', hasEscalations)}
-       AND j.updated_at < now() - ($4::int * interval '1 day')
-     ${keyset}
-     ORDER BY j.expired_at, j.id
-     LIMIT $3
-     FOR UPDATE OF j SKIP LOCKED`,
+    `WITH candidates AS MATERIALIZED (
+       SELECT j.id, j.key, j.origin_id, j.parent_id, j.expired_at
+       FROM ${schema}.jobs j
+       WHERE ${jobsInScope('$1', '$2')}
+         AND j.updated_at < now() - ($4::int * interval '1 day')
+       ${keyset}
+       ORDER BY j.expired_at, j.id
+       LIMIT $3
+     ),
+     checked AS MATERIALIZED (
+       SELECT j.id, j.expired_at, ${jobProtected(schema, hasEscalations)} AS protected
+       FROM candidates j
+     ),
+     locked AS MATERIALIZED (
+       SELECT j.id FROM ${schema}.jobs j
+       WHERE j.id IN (SELECT id FROM checked WHERE NOT protected)
+       FOR UPDATE OF j SKIP LOCKED
+     )
+     SELECT c.id::text AS id, ${iso('c.expired_at')} AS at,
+       c.id IN (SELECT id FROM locked) AS locked
+     FROM checked c
+     ORDER BY c.expired_at, c.id`,
     params,
   );
   if (rows.length === 0) {
     return { deleted: 0, attributesDeleted: 0, watermark: null, visited: 0 };
   }
-  const ids = rows.map((row: any) => row.id);
 
-  // 2. Attributes in one statement, then the jobs
-  const attributes = await client.query(
-    `DELETE FROM ${schema}.jobs_attributes WHERE job_id = ANY ($1::uuid[])`,
-    [ids],
-  );
-  const jobs = await client.query(
-    `DELETE FROM ${schema}.jobs WHERE id = ANY ($1::uuid[])`,
-    [ids],
-  );
+  // 3. Attributes in one statement, then the jobs
+  const ids = rows.filter((row: any) => row.locked).map((row: any) => row.id);
+  let attributesDeleted = 0;
+  let deleted = 0;
+  if (ids.length > 0) {
+    const attributes = await client.query(
+      `DELETE FROM ${schema}.jobs_attributes WHERE job_id = ANY ($1::uuid[])`,
+      [ids],
+    );
+    const jobs = await client.query(
+      `DELETE FROM ${schema}.jobs WHERE id = ANY ($1::uuid[])`,
+      [ids],
+    );
+    attributesDeleted = toNumber(attributes.rowCount);
+    deleted = toNumber(jobs.rowCount);
+  }
 
+  // 4. The watermark passes the whole window, protected rows included
   const last = rows[rows.length - 1];
   return {
-    deleted: toNumber(jobs.rowCount),
-    attributesDeleted: toNumber(attributes.rowCount),
+    deleted,
+    attributesDeleted,
     watermark: { at: last.at, id: last.id },
     visited: rows.length,
   };

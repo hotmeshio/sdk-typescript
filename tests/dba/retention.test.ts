@@ -286,6 +286,30 @@ describe('DBA | retention | Postgres', () => {
     expect(await jobCount()).toBe(1);
   });
 
+  it('passes a window of protected jobs and deletes the eligible ones behind it', async () => {
+    await seedJob({ jid: 'root' });
+    for (let i = 0; i < 3; i++) {
+      await seedJob({ jid: `child-${i}`, origin: 'root', completedDaysAgo: 100 - i, retentionEndsDaysAgo: 70 - i });
+    }
+    await seedOldJob('free');
+    const criteria = { target: 'jobs' as const, before, asOf: await asOfNow() };
+
+    const first = await DBA.deleteRetentionBatch({ appId, client, limit: 2, criteria });
+    expect(first).toMatchObject({ deleted: 0, attributesDeleted: 0, done: false });
+    expect(first.watermark).not.toBeNull();
+
+    const second = await DBA.deleteRetentionBatch({
+      appId, client, limit: 2, after: first.watermark, criteria,
+    });
+    expect(second).toMatchObject({ deleted: 1, attributesDeleted: 3, done: false });
+
+    const third = await DBA.deleteRetentionBatch({
+      appId, client, limit: 2, after: second.watermark, criteria,
+    });
+    expect(third).toMatchObject({ deleted: 0, done: true });
+    expect(await jobCount()).toBe(4);
+  });
+
   it('walks stream messages with a watermark and keeps dead letters', async () => {
     for (let i = 0; i < 5; i++) await seedMessage('worker_streams', 90 + i);
     await seedMessage('worker_streams', 90, true);
